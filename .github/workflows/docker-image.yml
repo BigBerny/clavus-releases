@@ -1,17 +1,25 @@
 # Clavus Server for Linux: builds ghcr.io/bigberny/clavus-server from the
 # signed hosted bundle of each server release and pushes it (tags <version>,
-# <payloadBuildId> and stable). Setup for people: https://getclavus.app/install#linux
+# <payloadBuildId> and stable) for x86_64 and ARM64. Setup for people:
+# https://getclavus.app/install#linux
 #
 # The release (clavus-server scripts/release.mjs) is published first and its
-# files upload afterwards, so the job waits for Clavus.Hosted.tar.gz and its
-# signature. The bundle is checked against the updater key in this repo
-# (.github/clavus-updater.pub) before anything from it runs; then its own
-# build script (openclaw-client/deploy/hosted/shared/build-self-host-image.sh)
-# builds the image, starts it once with a throwaway volume, checks the first
-# run and pushes.
+# files upload afterwards, so the first job waits for Clavus.Hosted.tar.gz and
+# its signature. Every job checks the bundle against the updater key in this
+# repo (.github/clavus-updater.pub, .github/scripts/fetch-bundle.sh) before
+# anything from it runs.
+#
+# Each CPU builds natively on its own runner (ubuntu-24.04 and ubuntu-24.04-arm,
+# no emulation: an emulated x64 Claude CLI crashes) with the bundle's own build
+# script (openclaw-client/deploy/hosted/shared/build-self-host-image.sh --arch),
+# which starts the image once with a throwaway volume, checks the first run and
+# pushes <version>-<arch>. When both pass, the last job joins them under the
+# plain tags, so `docker compose pull` gets the right one on either CPU and an
+# ARM failure never leaves x86 people with a half tag. A bundle whose script
+# has no --arch yet (1.0.123 and older) builds x86_64 only, as before.
 #
 # Run by hand (Actions → Docker image → Run workflow) to rebuild a release.
-# Each release builds on its own runner (no queue that could drop one). The
+# Each release builds on its own runners (no queue that could drop one). The
 # stable tag only moves to the newest published (not pre-) server release, so
 # an older or slower build never replaces it.
 
@@ -34,17 +42,25 @@ permissions:
   contents: read
   packages: write
 
+env:
+  TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+  IMAGE: ghcr.io/bigberny/clavus-server
+  GH_TOKEN: ${{ github.token }}
+
 jobs:
-  image:
+  prepare:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'server-v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 75
     env:
-      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
       # Asked for: a published (not pre-) release, or "Move stable" when run by hand.
       STABLE_ASKED: ${{ (github.event_name == 'release' && !github.event.release.prerelease) || inputs.stable }}
-      IMAGE: ghcr.io/bigberny/clavus-server
-      GH_TOKEN: ${{ github.token }}
+    outputs:
+      version: ${{ steps.info.outputs.version }}
+      build_id: ${{ steps.info.outputs.build_id }}
+      stable: ${{ steps.info.outputs.stable }}
+      multiarch: ${{ steps.info.outputs.multiarch }}
+      matrix: ${{ steps.info.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,13 +69,12 @@ jobs:
 
       - name: Wait for the bundle
         run: |
-          if [[ ! "$TAG" =~ ^server-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+          if [[ ! "$TAG" =~ ^server-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::not a server release tag: $TAG"
             exit 1
           fi
-          echo "VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
           # Up to an hour: the Server.app DMG (~800 MB) uploads in the same run.
-          for i in $(seq 1 120); do
+          for _ in $(seq 1 120); do
             n="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
               --jq '[.assets[] | select(.state == "uploaded" and (.name == "Clavus.Hosted.tar.gz" or .name == "Clavus.Hosted.tar.gz.sig"))] | length' 2>/dev/null || echo 0)"
             if [ "$n" = 2 ]; then exit 0; fi
@@ -69,27 +84,103 @@ jobs:
           exit 1
 
       - name: Download and check the signature
-        run: |
-          mkdir -p dl bundle
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D dl -p 'Clavus.Hosted.tar.gz' -p 'Clavus.Hosted.tar.gz.sig'
-          node .github/scripts/verify-minisign.mjs dl/Clavus.Hosted.tar.gz dl/Clavus.Hosted.tar.gz.sig .github/clavus-updater.pub
-          tar -xzf dl/Clavus.Hosted.tar.gz -C bundle
+        run: bash .github/scripts/fetch-bundle.sh "$TAG"
 
-      - name: Build, check and push
+      - name: What to build
+        id: info
         run: |
-          STABLE=false
+          version="${TAG#server-v}"
+          build_id="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("bundle/hosted-manifest.json","utf8")).payloadBuildId)')"
+          if [[ ! "$build_id" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::payloadBuildId '$build_id' is not usable as a tag"
+            exit 1
+          fi
+          stable=false
           if [ "$STABLE_ASKED" = true ]; then
             newest="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
               --jq '.[] | select(.prerelease | not) | select(.draft | not) | .tag_name' \
               | grep -E '^server-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
-            if [ "$newest" = "$TAG" ]; then STABLE=true; else echo "::notice::$TAG is not the newest server release ($newest): stable stays"; fi
+            if [ "$newest" = "$TAG" ]; then stable=true; else echo "::notice::$TAG is not the newest server release ($newest): stable stays"; fi
           fi
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          flags=(--push)
-          if [ "$STABLE" = true ]; then flags+=(--stable); fi
-          bash bundle/openclaw-client/deploy/hosted/shared/build-self-host-image.sh bundle "$IMAGE" "$VERSION" "${flags[@]}"
+          if grep -q -- '--arch' bundle/openclaw-client/deploy/hosted/shared/build-self-host-image.sh; then
+            multiarch=true
+            matrix='[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]'
+          else
+            multiarch=false
+            matrix='[{"arch":"amd64","runner":"ubuntu-24.04"}]'
+            echo "::notice::$TAG builds x86_64 only (its build script has no --arch)"
+          fi
           {
-            echo "### Clavus Server $VERSION for Linux"
+            echo "version=$version"
+            echo "build_id=$build_id"
+            echo "stable=$stable"
+            echo "multiarch=$multiarch"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: prepare
+    strategy:
+      # Let the other CPU finish, so a failed one can be rerun on its own.
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      MULTIARCH: ${{ needs.prepare.outputs.multiarch }}
+      STABLE: ${{ needs.prepare.outputs.stable }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: .github
+
+      - name: Download and check the signature
+        run: bash .github/scripts/fetch-bundle.sh "$TAG"
+
+      - name: Build, check and push (${{ matrix.arch }})
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          script=bundle/openclaw-client/deploy/hosted/shared/build-self-host-image.sh
+          if [ "$MULTIARCH" = true ]; then
+            bash "$script" bundle "$IMAGE" "$VERSION" --arch "${{ matrix.arch }}" --push
+          else
+            # Older bundle: x86_64 only, the script pushes the plain tags itself.
+            flags=(--push)
+            if [ "$STABLE" = true ]; then flags+=(--stable); fi
+            bash "$script" bundle "$IMAGE" "$VERSION" "${flags[@]}"
+            {
+              echo "### Clavus Server $VERSION for Linux (x86_64 only)"
+              echo
+              echo "\`$IMAGE:$VERSION\`$([ "$STABLE" = true ] && echo ' (also stable)')"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  join:
+    needs: [prepare, image]
+    if: needs.prepare.outputs.multiarch == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+      STABLE: ${{ needs.prepare.outputs.stable }}
+    steps:
+      - name: Join x86_64 and ARM64 under the plain tags
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tags=(-t "$IMAGE:$VERSION" -t "$IMAGE:$BUILD_ID")
+          if [ "$STABLE" = true ]; then tags+=(-t "$IMAGE:stable"); fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+          platforms="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}} {{end}}')"
+          for p in linux/amd64 linux/arm64; do
+            grep -q "$p" <<<"$platforms" || { echo "::error::$IMAGE:$VERSION has no $p ($platforms)"; exit 1; }
+          done
+          {
+            echo "### Clavus Server $VERSION for Linux (x86_64 and ARM64)"
             echo
-            echo "\`$IMAGE:$VERSION\`$([ "$STABLE" = true ] && echo ' (also stable)')"
+            echo "\`$IMAGE:$VERSION\`, \`$IMAGE:$BUILD_ID\`$([ "$STABLE" = true ] && echo ', stable')"
           } >> "$GITHUB_STEP_SUMMARY"
