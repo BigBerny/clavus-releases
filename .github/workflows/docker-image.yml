@@ -20,8 +20,9 @@
 #
 # Run by hand (Actions → Docker image → Run workflow) to rebuild a release.
 # Each release builds on its own runners (no queue that could drop one). The
-# stable tag only moves to the newest published (not pre-) server release, so
-# an older or slower build never replaces it.
+# stable tag only moves to the newest published (not pre-) server release,
+# asked again right before it moves (.github/scripts/is-newest.sh), so an
+# older, slower or rerun build never replaces it.
 
 name: Docker image
 
@@ -58,7 +59,8 @@ jobs:
     outputs:
       version: ${{ steps.info.outputs.version }}
       build_id: ${{ steps.info.outputs.build_id }}
-      stable: ${{ steps.info.outputs.stable }}
+      sha256: ${{ steps.fetch.outputs.sha256 }}
+      stable_asked: ${{ steps.info.outputs.stable_asked }}
       multiarch: ${{ steps.info.outputs.multiarch }}
       matrix: ${{ steps.info.outputs.matrix }}
     steps:
@@ -84,7 +86,8 @@ jobs:
           exit 1
 
       - name: Download and check the signature
-        run: bash .github/scripts/fetch-bundle.sh "$TAG"
+        id: fetch
+        run: echo "sha256=$(bash .github/scripts/fetch-bundle.sh "$TAG")" >> "$GITHUB_OUTPUT"
 
       - name: What to build
         id: info
@@ -94,13 +97,6 @@ jobs:
           if [[ ! "$build_id" =~ ^[A-Za-z0-9._-]+$ ]]; then
             echo "::error::payloadBuildId '$build_id' is not usable as a tag"
             exit 1
-          fi
-          stable=false
-          if [ "$STABLE_ASKED" = true ]; then
-            newest="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
-              --jq '.[] | select(.prerelease | not) | select(.draft | not) | .tag_name' \
-              | grep -E '^server-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
-            if [ "$newest" = "$TAG" ]; then stable=true; else echo "::notice::$TAG is not the newest server release ($newest): stable stays"; fi
           fi
           if grep -q -- '--arch' bundle/openclaw-client/deploy/hosted/shared/build-self-host-image.sh; then
             multiarch=true
@@ -113,7 +109,7 @@ jobs:
           {
             echo "version=$version"
             echo "build_id=$build_id"
-            echo "stable=$stable"
+            echo "stable_asked=$STABLE_ASKED"
             echo "multiarch=$multiarch"
             echo "matrix=$matrix"
           } >> "$GITHUB_OUTPUT"
@@ -128,9 +124,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
+      ARCH: ${{ matrix.arch }}
       VERSION: ${{ needs.prepare.outputs.version }}
+      SHA256: ${{ needs.prepare.outputs.sha256 }}
       MULTIARCH: ${{ needs.prepare.outputs.multiarch }}
-      STABLE: ${{ needs.prepare.outputs.stable }}
+      STABLE_ASKED: ${{ needs.prepare.outputs.stable_asked }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -138,25 +136,38 @@ jobs:
           sparse-checkout: .github
 
       - name: Download and check the signature
-        run: bash .github/scripts/fetch-bundle.sh "$TAG"
+        run: bash .github/scripts/fetch-bundle.sh "$TAG" "$SHA256"
 
       - name: Build, check and push (${{ matrix.arch }})
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           script=bundle/openclaw-client/deploy/hosted/shared/build-self-host-image.sh
           if [ "$MULTIARCH" = true ]; then
-            bash "$script" bundle "$IMAGE" "$VERSION" --arch "${{ matrix.arch }}" --push
+            bash "$script" bundle "$IMAGE" "$VERSION" --arch "$ARCH" --push
+            # The digest this job pushed, so the join uses exactly these images even
+            # when another run pushes the same <version>-<arch> tag meanwhile.
+            digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$VERSION-$ARCH" | grep -m1 "^$IMAGE@sha256:" || true)"
+            if [ -z "$digest" ]; then echo "::error::no pushed digest for $IMAGE:$VERSION-$ARCH"; exit 1; fi
+            mkdir -p digest && echo "$digest" > "digest/$ARCH"
           else
             # Older bundle: x86_64 only, the script pushes the plain tags itself.
             flags=(--push)
-            if [ "$STABLE" = true ]; then flags+=(--stable); fi
+            stable=false
+            if [ "$STABLE_ASKED" = true ] && bash .github/scripts/is-newest.sh "$TAG"; then stable=true; flags+=(--stable); fi
             bash "$script" bundle "$IMAGE" "$VERSION" "${flags[@]}"
             {
               echo "### Clavus Server $VERSION for Linux (x86_64 only)"
               echo
-              echo "\`$IMAGE:$VERSION\`$([ "$STABLE" = true ] && echo ' (also stable)')"
+              echo "\`$IMAGE:$VERSION\`$([ "$stable" = true ] && echo ' (also stable)')"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - if: needs.prepare.outputs.multiarch == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digest/${{ matrix.arch }}
+          retention-days: 7
 
   join:
     needs: [prepare, image]
@@ -166,21 +177,37 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       BUILD_ID: ${{ needs.prepare.outputs.build_id }}
-      STABLE: ${{ needs.prepare.outputs.stable }}
+      STABLE_ASKED: ${{ needs.prepare.outputs.stable_asked }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: .github
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digest
+          merge-multiple: true
+
       - name: Join x86_64 and ARM64 under the plain tags
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          tags=(-t "$IMAGE:$VERSION" -t "$IMAGE:$BUILD_ID")
-          if [ "$STABLE" = true ]; then tags+=(-t "$IMAGE:stable"); fi
-          docker buildx imagetools create "${tags[@]}" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
-          docker buildx imagetools inspect "$IMAGE:$VERSION"
-          platforms="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}} {{end}}')"
+          amd64="$(cat digest/amd64)"
+          arm64="$(cat digest/arm64)"
+          # Check the joined index before any plain tag points at it.
+          docker buildx imagetools create --dry-run "$amd64" "$arm64" > index.json
+          platforms="$(node -e 'const m=JSON.parse(require("fs").readFileSync("index.json","utf8")).manifests||[]; console.log(m.map(x=>x.platform?x.platform.os+"/"+x.platform.architecture:"").join(" "))')"
           for p in linux/amd64 linux/arm64; do
-            grep -q "$p" <<<"$platforms" || { echo "::error::$IMAGE:$VERSION has no $p ($platforms)"; exit 1; }
+            grep -qw "$p" <<<"$platforms" || { echo "::error::the joined index has no $p ($platforms)"; cat index.json; exit 1; }
           done
+          tags=(-t "$IMAGE:$VERSION" -t "$IMAGE:$BUILD_ID")
+          stable=false
+          if [ "$STABLE_ASKED" = true ] && bash .github/scripts/is-newest.sh "$TAG"; then stable=true; tags+=(-t "$IMAGE:stable"); fi
+          docker buildx imagetools create "${tags[@]}" "$amd64" "$arm64"
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
           {
             echo "### Clavus Server $VERSION for Linux (x86_64 and ARM64)"
             echo
-            echo "\`$IMAGE:$VERSION\`, \`$IMAGE:$BUILD_ID\`$([ "$STABLE" = true ] && echo ', stable')"
+            echo "\`$IMAGE:$VERSION\`, \`$IMAGE:$BUILD_ID\`$([ "$stable" = true ] && echo ', stable')"
           } >> "$GITHUB_STEP_SUMMARY"
